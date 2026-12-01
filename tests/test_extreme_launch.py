@@ -22,7 +22,7 @@ class ExtremeLaunchTest(LaunchTest):
         kcfg = json.loads(vllm_part[vllm_part.index("--kernel-config") + 1])
         self.assertEqual(kcfg["linear_backend_per_quant"]["nvfp4_w4a16"], "b12x")
         self.assertNotIn("--linear-backend", vllm_part)
-        self.assertIn("--language-model-only", vllm_part)
+        self.assertNotIn("--language-model-only", vllm_part)
         # Lossless profile must NOT quantize target lm_head, HC, embed, or dense side layers.
         self.assertFalse(any(a.startswith("VLLM_TARGET_LM_HEAD_QUANT=") for a in docker_part))
         self.assertFalse(any(a.startswith("VLLM_HC_QUANT=") for a in docker_part))

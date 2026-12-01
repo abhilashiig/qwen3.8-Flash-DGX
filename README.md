@@ -43,9 +43,9 @@ shared network, use an authenticated gateway or set vLLM's `--api-key`. See
 | What you need | Profile |
 | --- | --- |
 | General serving up to 500k tokens | `default` / `mtp-fast` |
-| Fastest solo & long-context decode at 500k (text-only, Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache) | `extreme-fast` |
-| Cold-prefill & 4x-batch priority at 500k (text-only, FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache) | `extreme-max` |
-| 100% lossless text-only at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes) | `extreme-lossless` |
+| Fastest solo & long-context decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
+| Cold-prefill & 4x-batch priority at 500k (FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-max` |
+| 100% lossless at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes, vision enabled) | `extreme-lossless` |
 | Faster greedy and sampled solo decode near 1M | `dflash-1m` |
 | More shared KV capacity at 1M | `mtp4-1m` |
 | Shorter interruptions to active streams during long prefills | `shared` |
@@ -90,22 +90,22 @@ recreate the container. Existing prepared hybrid checkpoints can be reused.
 
 ## GB10 extreme optimization profiles
 
-For text-only workloads on a single GB10 at **500k context** (`909,509` FP8 KV
-tokens), three opt-in profiles in `profiles/` build on **vLLM 0.34.0**
+For single-GB10 serving at **500k context** (`909,509` FP8 KV tokens, vision
+enabled), three opt-in profiles in `profiles/` build on **vLLM 0.34.0**
 (`torch 2.14.0+cu130`) using image `qwen38-flash-dgx:v0.34-extreme`:
 
 - **`extreme-fast`** *(recommended daily driver)*: `MOE_BACKEND=marlin` (W4A16
   BF16-activation MoE), per-quant kernel routing (`b12x` for NVFP4 W4A16 +
   Cutlass for Block-FP8 side layers), online NVFP4 on target `lm_head` / 97
   HyperConnections / PLE `kv_proj` / MTP dense layers, online FP8 `embed_tokens`,
-  `--language-model-only`, and a native C++17 compact 4-way CLOCK PLE row cache
-  (`2048` MiB cap → 8.39M rows ≈ 32 GiB OS page-cache equivalent, ~4.2 µs warm
-  decode gather).
+  and a native C++17 compact 4-way CLOCK PLE row cache (`2048` MiB cap → 8.39M
+  rows ≈ 32 GiB OS page-cache equivalent, ~4.2 µs warm decode gather). Pass
+  `LANGUAGE_MODEL_ONLY=1` if you want to skip the ~856 MiB vision tower.
 - **`extreme-max`** *(cold-prefill priority)*: Same as `extreme-fast` with the
   stock `FLASHINFER_CUTLASS` W4A4 MoE backend to preserve peak cold long-context
   prefill speed.
 - **`extreme-lossless`** *(100% lossless)*: C++ PLE row cache + NVFP4 MTP dense/head
-  + `--language-model-only` with stock MoE and zero target-weight quantization.
+  with stock MoE and zero target-weight quantization.
 
 Measured on a single DGX Spark (NVIDIA GB10, `sm_121a`, exact code tokens,
 `tg128`, cold prefix):
