@@ -91,8 +91,8 @@ recreate the container. Existing prepared hybrid checkpoints can be reused.
 ## GB10 extreme optimization profiles
 
 For text-only workloads on a single GB10 at **500k context** (`909,509` FP8 KV
-tokens), three opt-in profiles in `profiles/` build on `mtp-fast` using image
-`qwen38-flash-dgx:v0.33-extreme`:
+tokens), three opt-in profiles in `profiles/` build on **vLLM 0.34.0**
+(`torch 2.14.0+cu130`) using image `qwen38-flash-dgx:v0.34-extreme`:
 
 - **`extreme-fast`** *(recommended daily driver)*: `MOE_BACKEND=marlin` (W4A16
   BF16-activation MoE), per-quant kernel routing (`b12x` for NVFP4 W4A16 +
@@ -110,19 +110,21 @@ tokens), three opt-in profiles in `profiles/` build on `mtp-fast` using image
 Measured on a single DGX Spark (NVIDIA GB10, `sm_121a`, exact code tokens,
 `tg128`, cold prefix):
 
-| Workload (500k ctx, `tg128`) | `mtp-fast` baseline | `extreme-fast` (`marlin`) | `extreme-max` (`cutlass`) |
-| --- | ---: | ---: | ---: |
-| Batch `1x` (`pp1024`) | 54.2 tok/s (`596 ms` TTFT) | **67.1–69.0 tok/s** (`526–534 ms`) | 63.0 tok/s (`513 ms`) |
-| Batch `2x` (`pp1024`) | 85.7 tok/s | **99.5–104.5 tok/s** | 92.0 tok/s |
-| Batch `4x` (`pp1024`) | 125.4 tok/s | **130.5–146.4 tok/s** | 142.7 tok/s |
-| `pp32768 / tg128` | 52.0 tok/s (`pp 3,110`) | **62.7 tok/s** (`pp 2,798`) | 61.6 tok/s (`pp 3,065`) |
-| `pp65536 / tg128` | 49.2 tok/s (`pp 3,282`) | **63.6 tok/s** (`pp 2,812`) | 58.7 tok/s (`pp 3,081`) |
-| `pp131072 / tg128` | 50.2 tok/s (`pp 3,177`) | **64.8 tok/s** (`pp 2,732`) | — |
-| `pp200000 / tg128` | 52.2 tok/s (`pp 3,081`) | **62.3 tok/s** (`pp 2,664`) | — |
-| Peak unified memory | 106.40 GB | **102.81 GB** (−3.59 GB) | 104.55 GB (−1.85 GB) |
+| Workload (500k ctx, `tg128`) | `v0.33 mtp-fast` baseline | `v0.33 extreme-fast` | `v0.34 extreme-fast` | `v0.33 extreme-max` |
+| --- | ---: | ---: | ---: | ---: |
+| Batch `1x` (`pp1024`) | 54.2 tok/s (`596 ms`) | **67.1–69.0 tok/s** (`526–534 ms`) | 63.3–64.4 tok/s (`515–531 ms`) | 63.0 tok/s (`513 ms`) |
+| Batch `2x` (`pp1024`) | 85.7 tok/s | 99.5–104.5 tok/s | **103.0 tok/s** (`823 ms`) | 92.0 tok/s |
+| Batch `4x` (`pp1024`) | 125.4 tok/s | 130.5–146.4 tok/s | 132.2 tok/s | **142.7 tok/s** |
+| `pp32768 / tg128` | 52.0 tok/s (`pp 3,110`) | 62.7 tok/s (`pp 2,798`) | **63.2 tok/s** (`pp 2,760`) | 61.6 tok/s (`pp 3,065`) |
+| `pp65536 / tg128` | 49.2 tok/s (`pp 3,282`) | **63.6 tok/s** (`pp 2,812`) | 61.6 tok/s (`pp 2,779`) | 58.7 tok/s (`pp 3,081`) |
+| `pp131072 / tg128` | 50.2 tok/s (`pp 3,177`) | 64.8 tok/s (`pp 2,732`) | **69.0 tok/s** (`pp 2,698`) | — |
+| `pp200000 / tg128` | 52.2 tok/s (`pp 3,081`) | 62.3 tok/s (`pp 2,664`) | **66.2 tok/s** (`pp 2,631`) | — |
+| Peak unified memory | 106.40 GB | 102.81 GB (−3.59 GB) | **100.86 GB (−5.54 GB)** | 104.55 GB (−1.85 GB) |
+| Weight load time | ~90 s | 89.2 s | **45.2 s (2.0× faster)** | ~89 s |
 
-`extreme-fast` passed 6/6 on `bench_tool_json.py` and 6/6 (0 tool errors) on
-`bench_swe_micro.py`, with no drop in MTP draft acceptance (`3.02–3.22`).
+Both `v0.33` and `v0.34` `extreme-fast` passed **6/6** on `bench_tool_json.py`
+and **6/6 (0 tool errors)** on `bench_swe_micro.py` (`v0.34.0` uses its native
+Qwen3 incremental parser and native integrated-GPU `copy_weight_` loader).
 
 ```bash
 ./flash setup extreme-fast
@@ -172,7 +174,7 @@ With `published`, lower `CTX` if the engine reports a smaller KV ceiling.
 
 | Date | Change |
 | --- | --- |
-| 2026-12-01 | **GB10 extreme optimization profiles (`extreme-fast`, `extreme-max`, `extreme-lossless`).** Native C++17 PLE row cache, Marlin W4A16 MoE, per-quant `b12x`/Cutlass routing, and online NVFP4/FP8 quantization (+20–29% decode, −3.6 GB peak memory at 500k context). [Details and benchmarks](#gb10-extreme-optimization-profiles). |
+| 2026-12-01 | **vLLM 0.34.0 port + GB10 extreme profiles (`extreme-fast`, `extreme-max`, `extreme-lossless`).** Native C++17 PLE row cache, Marlin W4A16 MoE, per-quant `b12x`/Cutlass routing, and online NVFP4/FP8 quantization (+20–37% long-context decode, −5.5 GB peak memory, 2× faster weight load at 500k context). [Details and benchmarks](#gb10-extreme-optimization-profiles). |
 | 2026-11-15 | **Opt-in prefix-cache checkpoint workaround for vLLM 0.33.** [Configuration, cache-hit checks and validation limits](docs/PREFIX-CACHE-WORKAROUND.md). |
 | 2026-11-04 | **vLLM 0.33 and `mtp-fast` by default.** [Upgrade and measurements](#vllm-v033-upgrade). |
 | 2026-11-04 | **1M-context profiles.** `dflash-1m` and `mtp4-1m` passed retrieval at 990k. [Results and profile choice](#choosing-a-1m-context-profile). |
