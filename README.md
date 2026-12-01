@@ -43,7 +43,7 @@ shared network, use an authenticated gateway or set vLLM's `--api-key`. See
 | What you need | Profile |
 | --- | --- |
 | General serving up to 500k tokens | `default` / `mtp-fast` |
-| Fastest real-world coding & general decode at 500k (Marlin W4A16 MoE + W8A16 Marlin FP8 side + online NVFP4 MTP MoE + 3 GiB Lemire C++ PLE cache, vision enabled) | `extreme-coding` |
+| Fastest real-world coding & general decode at 500k with full prefill speed (Marlin W4A16 MoE + Cutlass FP8 side + online NVFP4 MTP MoE + 3 GiB Lemire C++ PLE cache, vision enabled) | `extreme-coding` |
 | Fastest single-checkpoint MTP decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
 | Cold-prefill & 4x-batch priority at 500k (FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-max` |
 | 100% lossless at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes, vision enabled) | `extreme-lossless` |
@@ -95,21 +95,18 @@ For single-GB10 serving at **500k context** (vision enabled), four opt-in
 profiles in `profiles/` build on **vLLM 0.34.0** (`torch 2.14.0+cu130`):
 
 - **`extreme-coding`** *(recommended real-world coding & daily driver, image `qwen38-flash-dgx:v0.34-extreme-coding`)*:
-  Builds on `extreme-fast` (`MOE_BACKEND=marlin`, `MTP=3`, vision enabled, 500k
-  ctx) with three 100% lossless real-world decode upgrades — no extra draft
-  checkpoint needed:
-  1. **`SIDE_FP8_MARLIN=1` (`SIDE_FP8_MARLIN_SKIP_SUBSTRS=in_proj_qkvz`)**:
-     Runs 156 of the loaded 128×128 Block-FP8 dense side layers (`out_proj`,
-     `qkv_proj`, `o_proj`, `shared_expert`) through **Marlin W8A16 FP8**
-     (keeps activations in BF16 — higher precision than W8A8 Cutlass — while
-     skipping `in_proj_qkvz` to preserve long-context prefill speed).
-  2. **`MTP_MOE_NVFP4=1`**: Online-quantizes the MTP drafter's 512 Block-FP8
+  Builds on `extreme-fast` (`MOE_BACKEND=marlin`, `MTP=3`, Cutlass Block-FP8
+  side layers for full prefill speed, vision enabled, 500k ctx) with two 100%
+  lossless upgrades — no extra draft checkpoint needed:
+  1. **`MTP_MOE_NVFP4=1`**: Online-quantizes the MTP drafter's 512 Block-FP8
      experts to **NVFP4 W4A16 Marlin** during weight loading (`2,401 -> 1,350 MiB`,
      `-1.05 GiB` VRAM freed, `1.47×` faster MTP MoE, 100% lossless via target
-     verification).
-  3. **3 GiB Lemire fast-range C++17 PLE row cache (`PLE_CACHE_MB=3072`)**:
+     verification, zero prefill penalty).
+  2. **3 GiB Lemire fast-range C++17 PLE row cache (`PLE_CACHE_MB=3072`)**:
      Reinvests the freed VRAM into **19.15M cached PLE rows** (`~73 GiB` OS
      page-cache equivalent, `87.2%` warm hit rate, parallel multi-miss gather).
+  *(Opt-in: set `SIDE_FP8_MARLIN=1 SIDE_FP8_MARLIN_SKIP_SUBSTRS=in_proj_qkvz` to
+  trade ~8% long-context prefill speed for +3–8% long-context/batch decode.)*
 - **`extreme-fast`** *(single-checkpoint daily driver, image `qwen38-flash-dgx:v0.34-extreme`)*: `MOE_BACKEND=marlin` (W4A16
   BF16-activation MoE), per-quant kernel routing (`b12x` for NVFP4 W4A16 +
   Cutlass for Block-FP8 side layers), online NVFP4 on target `lm_head` / 97
