@@ -120,10 +120,12 @@ RUN g++ -O3 -std=c++17 -shared -fPIC -pthread \
 
 # --- 26. Opt-in extreme GB10/SM121 online quant & MoE hooks (vllm_extreme_quant.py) ---
 # Inert unless VLLM_TARGET_LM_HEAD_QUANT / VLLM_HC_QUANT / VLLM_MTP_DENSE_QUANT /
-# VLLM_SIDE_EXTRA_QUANT / VLLM_SIDE_FP8_TO_NVFP4 / VLLM_EMBED_FP8 / VLLM_MOE_TOPK_OVERRIDE are set.
+# VLLM_DFLASH_QUANT / VLLM_DFLASH_DRAFT_VOCAB / VLLM_SIDE_EXTRA_QUANT /
+# VLLM_SIDE_FP8_TO_NVFP4 / VLLM_EMBED_FP8 / VLLM_MOE_TOPK_OVERRIDE are set.
 COPY src/vllm_extreme_quant.py ${SP}/vllm_extreme_quant.py
 RUN printf '\n\n# --- qwen38-flash-dgx: opt-in extreme HC quant ---\nfrom vllm_extreme_quant import apply_hyperconnection as _eq_hc\n_eq_hc()\n' >> ${PKG}/hyperconnection.py \
  && printf '\n\n# --- qwen38-flash-dgx: opt-in extreme model quant/MoE ---\nfrom vllm_extreme_quant import apply_model as _eq_model\n_eq_model()\n' >> ${PKG}/model.py \
  && printf '\n\n# --- qwen38-flash-dgx: opt-in extreme MTP dense quant ---\nfrom vllm_extreme_quant import apply_mtp as _eq_mtp\n_eq_mtp()\n' >> ${PKG}/mtp.py \
- && python3 -c "import ast; [ast.parse(open(p).read()) for p in ('${PKG}/hyperconnection.py','${PKG}/model.py','${PKG}/mtp.py','${SP}/vllm_extreme_quant.py')]; print('vllm_extreme_quant wired OK')"
+ && printf '\n\n# --- qwen38-flash-dgx: opt-in extreme DFlash2 quant/draft-vocab ---\nfrom vllm_extreme_quant import apply_dflash2 as _eq_df2\n_eq_df2()\n' >> ${SP}/vllm/model_executor/models/qwen3_dflash2.py \
+ && python3 -c "import ast; [ast.parse(open(p).read()) for p in ('${PKG}/hyperconnection.py','${PKG}/model.py','${PKG}/mtp.py','${SP}/vllm/model_executor/models/qwen3_dflash2.py','${SP}/vllm_extreme_quant.py')]; print('vllm_extreme_quant wired OK')"
 LABEL qwen38.extreme=1

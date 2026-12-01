@@ -76,6 +76,22 @@ class ExtremeLaunchTest(LaunchTest):
         self.assertEqual(spec["fly_window_size"], 2)
         self.assertEqual(spec["fly_entropy_threshold"], 0.3)
 
+    def test_extreme_coding_profile_flags(self):
+        r = self.run_script("flash", "serve", "extreme-coding")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        args = next(x for x in self.calls() if x[0] == "run")
+        docker_part = args[:args.index("test-image")]
+        vllm_part = args[args.index("test-image"):]
+        self.assertEqual(vllm_part[vllm_part.index("--moe-backend") + 1], "marlin")
+        self.assertIn("--attention-config.use_trtllm_attention=false", vllm_part)
+        self.assertIn("VLLM_DFLASH_QUANT=fp8", docker_part)
+        self.assertIn("VLLM_FP8_HYBRID_DISPATCH=1", docker_part)
+        self.assertIn("VLLM_PLE_MMAP_CACHE_MB=2048", docker_part)
+        self.assertNotIn("--language-model-only", vllm_part)
+        spec = json.loads(vllm_part[vllm_part.index("--speculative-config") + 1])
+        self.assertEqual(spec["method"], "dflash")
+        self.assertEqual(spec["num_speculative_tokens"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()

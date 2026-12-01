@@ -64,9 +64,12 @@ def _shape_ok_for_online(out_features: int, in_features: int, mode: str) -> bool
 
 
 def _prebuild_draft_vocab_head(layer: nn.Module) -> None:
-    """If VLLM_MTP_DRAFT_VOCAB is active, slice & quantize the reduced draft head
-    BEFORE target lm_head frees its BF16 weight."""
-    dv_path = os.environ.get("VLLM_MTP_DRAFT_VOCAB", "").strip()
+    """If VLLM_MTP_DRAFT_VOCAB or VLLM_DFLASH_DRAFT_VOCAB is active, slice &
+    quantize the reduced draft head BEFORE target lm_head frees its BF16 weight."""
+    dv_path = (
+        os.environ.get("VLLM_MTP_DRAFT_VOCAB", "").strip()
+        or os.environ.get("VLLM_DFLASH_DRAFT_VOCAB", "").strip()
+    )
     if not dv_path or layer.weight.dtype not in (torch.bfloat16, torch.float16):
         return
     import numpy as np
@@ -78,7 +81,10 @@ def _prebuild_draft_vocab_head(layer: nn.Module) -> None:
     ids = torch.from_numpy(np.load(dv_path).astype(np.int64)).to(w.device)
     ids = ids[(ids >= 0) & (ids < vocab)]
     wk = w.index_select(0, ids).contiguous()
-    dv_quant = os.environ.get("VLLM_MTP_DRAFT_VOCAB_QUANT", "").strip().lower()
+    dv_quant = (
+        os.environ.get("VLLM_MTP_DRAFT_VOCAB_QUANT", "").strip().lower()
+        or os.environ.get("VLLM_DFLASH_DRAFT_VOCAB_QUANT", "").strip().lower()
+    )
     if dv_quant == "nvfp4":
         packed, scales, gscale = _quantize_nvfp4(wk)
         qmod = nn.Module()
@@ -696,8 +702,108 @@ def apply_mtp() -> None:
     cls._extreme_mtp_patched = True
 
 
+def apply_dflash2() -> None:
+    """Opt-in 100% lossless optimizations for DFlash2 draft model:
+      VLLM_DFLASH_QUANT=fp8|nvfp4      Online-quantize all BF16 dense linears in
+                                       DFlash2Qwen3ForCausalLM (~907 -> ~255 MiB).
+      VLLM_DFLASH_DRAFT_VOCAB=<path>   Score reduced 65k NVFP4 draft head in
+                                       compute_candidates (~340 -> ~90 MiB) and
+                                       map top-k indices back to full-vocab IDs.
+    """
+    df_mode = _norm_mode("VLLM_DFLASH_QUANT")
+    dv_path = os.environ.get("VLLM_DFLASH_DRAFT_VOCAB", "").strip()
+    if not df_mode and not dv_path:
+        return
+
+    from vllm.model_executor.models import qwen3_dflash2 as df_mod
+
+    cls = getattr(df_mod, "DFlash2Qwen3ForCausalLM", None)
+    if cls is None or getattr(cls, "_extreme_dflash2_patched", False):
+        return
+
+    if df_mode:
+        orig_init = cls.__init__
+
+        def _df_init(self, *, vllm_config, prefix: str = "") -> None:
+            orig_init(self, vllm_config=vllm_config, prefix=prefix)
+            patched = 0
+            for name, mod in self.named_modules():
+                if _install_online_method_on_linear(mod, df_mode):
+                    patched += 1
+            logger.info(
+                "extreme_quant: quantized %d DFlash2 dense linears -> online %s (100%% lossless)",
+                patched, df_mode,
+            )
+
+        cls.__init__ = _df_init
+
+    if dv_path:
+        def _df_compute_candidates(self, hidden_states: torch.Tensor):
+            st = getattr(self, "_df_dv_state", None)
+            if st is None:
+                head = self.lm_head
+                prebuilt = getattr(head, "_dv_prebuilt", None)
+                if prebuilt is not None:
+                    st = self._df_dv_state = prebuilt
+                    if isinstance(prebuilt[1], tuple):
+                        self._df_dv_qmod_ref = prebuilt[1][0]
+                else:
+                    import numpy as np
+                    from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+                    from vllm.model_executor.layers.quantization.online.lm_head import _quantize_nvfp4
+
+                    w = head.weight.data
+                    vocab = int(getattr(head, "org_vocab_size", w.shape[0]))
+                    ids = torch.from_numpy(np.load(dv_path).astype(np.int64)).to(w.device)
+                    ids = ids[(ids >= 0) & (ids < vocab)]
+                    wk = w.index_select(0, ids).contiguous()
+                    dv_quant = os.environ.get("VLLM_DFLASH_DRAFT_VOCAB_QUANT", "").strip().lower()
+                    if dv_quant == "nvfp4" and w.dtype in (torch.bfloat16, torch.float16):
+                        packed, scales, gscale = _quantize_nvfp4(wk)
+                        qmod = nn.Module()
+                        qmod.weight = nn.Parameter(packed, requires_grad=False)
+                        qmod.weight_scale = nn.Parameter(scales, requires_grad=False)
+                        qmod.weight_global_scale = nn.Parameter(gscale, requires_grad=False)
+                        qmod.output_size_per_partition = int(wk.shape[0])
+                        qmod.input_size_per_partition = int(wk.shape[1])
+                        qmod.params_dtype = wk.dtype
+                        qkern = init_nvfp4_linear_kernel(use_a16=True)
+                        qkern.process_weights_after_loading(qmod)
+                        self._df_dv_qmod_ref = qmod
+                        st = self._df_dv_state = (ids, (qmod, qkern, wk.dtype), vocab)
+                    else:
+                        st = self._df_dv_state = (ids, wk, vocab)
+                    del wk
+                logger.info(
+                    "extreme_quant: DFlash2 reduced candidate head active (%d rows, 100%% lossless)",
+                    st[0].numel(),
+                )
+            ids, wk, _vocab = st
+            if isinstance(wk, tuple):
+                qmod, qkern, in_dtype = wk
+                red = qkern.apply_weights(qmod, hidden_states.to(in_dtype), None)
+            else:
+                red = torch.nn.functional.linear(hidden_states.to(wk.dtype), wk)
+            k = self.model.candidate_selector.top_k
+            values, local_ids = torch.topk(red, k, dim=-1)
+            global_ids = ids[local_ids]
+            values = values.float()
+            lp = self.candidate_logits_processor
+            if lp.scale != 1.0:
+                values = values * lp.scale
+            if lp.soft_cap is not None:
+                values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
+            return global_ids, values
+
+        cls.compute_candidates = _df_compute_candidates
+        logger.info("extreme_quant: DFlash2 reduced candidate head hook active (%s)", dv_path)
+
+    cls._extreme_dflash2_patched = True
+
+
 def apply_all() -> None:
     """Install all enabled extreme_quant hooks."""
     apply_hyperconnection()
     apply_model()
     apply_mtp()
+    apply_dflash2()

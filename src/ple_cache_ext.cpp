@@ -139,25 +139,13 @@ public:
             shards_[i] = ShardDesc{shard_ptrs[i], shard_rows[i]};
         }
 
-        // Size set count to largest power-of-two whose total bytes <= cache_bytes.
+        // Size set count to use the full cache_bytes budget via Lemire fast-range
+        // reduction (avoids power-of-two truncation wasting up to 50% of budget).
         // Each set has 4 ways: 4 * (8 key bytes + row_bytes) + 1 byte meta.
         int64_t bytes_per_set = kWays * (static_cast<int64_t>(sizeof(int64_t)) + row_bytes_) + 1;
         uint64_t max_sets = (cache_bytes > 0) ? static_cast<uint64_t>(cache_bytes / bytes_per_set) : 0;
-        uint64_t num_sets = 0;
-        if (max_sets >= 16) {
-            num_sets = 1;
-            while ((num_sets << 1) <= max_sets) num_sets <<= 1;
-        }
-        num_sets_ = num_sets;
-        shift_ = 64;
+        num_sets_ = (max_sets >= 16) ? max_sets : 0;
         if (num_sets_ > 0) {
-            uint64_t tmp = num_sets_;
-            int bits = 0;
-            while (tmp > 1) {
-                tmp >>= 1;
-                ++bits;
-            }
-            shift_ = 64 - bits;
             keys_.assign(num_sets_ * kWays, -1);
             values_.resize(num_sets_ * kWays * static_cast<uint64_t>(row_bytes_));
             meta_.assign(num_sets_, 0);
@@ -247,7 +235,7 @@ public:
 
             // Fetch misses from mmap in parallel (page faults overlap across threads)
             // directly into `out`, then populate the compact cache.
-            if (nmiss <= 4) {
+            if (nmiss <= 1) {
                 for (int m = 0; m < nmiss; ++m) {
                     const MissItem& it = misses[m];
                     const uint8_t* src = shards_[it.shard_idx].base + static_cast<size_t>(it.local_row) * rb;
@@ -294,7 +282,8 @@ private:
     static constexpr size_t kNumLockStripes = 1024;
 
     inline uint64_t hash_set(int64_t id) const {
-        return (static_cast<uint64_t>(id) * kFibHashMul) >> shift_;
+        uint64_t h = static_cast<uint64_t>(id) * kFibHashMul;
+        return static_cast<uint64_t>((static_cast<unsigned __int128>(h) * num_sets_) >> 64);
     }
 
     // 4-way CLOCK eviction: low 2 bits = hand pointer, high 4 bits = reference bits.
@@ -341,7 +330,6 @@ private:
     int64_t rows_total_;
     int row_bytes_;
     uint64_t num_sets_ = 0;
-    int shift_ = 64;
     std::vector<int64_t> keys_;
     std::vector<uint8_t> values_;
     std::vector<uint8_t> meta_;

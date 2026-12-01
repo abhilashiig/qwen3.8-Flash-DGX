@@ -43,7 +43,8 @@ shared network, use an authenticated gateway or set vLLM's `--api-key`. See
 | What you need | Profile |
 | --- | --- |
 | General serving up to 500k tokens | `default` / `mtp-fast` |
-| Fastest solo & long-context decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
+| Fastest coding & solo/batch decode at 500k (Marlin MoE + FP8 DFlash2-7 + hybrid `b12x`/Cutlass FP8 + Lemire C++ PLE cache, vision enabled) | `extreme-coding` |
+| Fastest single-checkpoint MTP decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
 | Cold-prefill & 4x-batch priority at 500k (FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-max` |
 | 100% lossless at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes, vision enabled) | `extreme-lossless` |
 | Faster greedy and sampled solo decode near 1M | `dflash-1m` |
@@ -90,16 +91,24 @@ recreate the container. Existing prepared hybrid checkpoints can be reused.
 
 ## GB10 extreme optimization profiles
 
-For single-GB10 serving at **500k context** (`909,509` FP8 KV tokens, vision
-enabled), three opt-in profiles in `profiles/` build on **vLLM 0.34.0**
-(`torch 2.14.0+cu130`) using image `qwen38-flash-dgx:v0.34-extreme`:
+For single-GB10 serving at **500k context** (vision enabled), four opt-in
+profiles in `profiles/` build on **vLLM 0.34.0** (`torch 2.14.0+cu130`):
 
-- **`extreme-fast`** *(recommended daily driver)*: `MOE_BACKEND=marlin` (W4A16
+- **`extreme-coding`** *(recommended for coding, image `qwen38-flash-dgx:v0.34-extreme-coding`)*:
+  Builds on `extreme-fast` with **DFlash2 parallel block-diffusion drafting**
+  (`DRAFT_TOKENS=7`, online FP8 on all 32 DFlash2 BF16 dense layers — 100%
+  lossless via target verification), `--attention-config.use_trtllm_attention=false`
+  (works around v0.34's FlashInfer XQA sliding-window bug past 2048 tokens),
+  hybrid `b12x` decode / Cutlass prefill Block-FP8 dispatch, and a Lemire
+  fast-range C++17 PLE row cache (`2048` MiB → **12.76M rows** ≈ 48.7 GiB
+  page-cache equivalent, +52% capacity in the same budget, parallel multi-miss
+  gather). Requires the one-time `./flash setup extreme-coding` (downloads
+  `incoai/Qwen3.8-Flash-Next-DFlash2`, ~1.15 GiB).
+- **`extreme-fast`** *(single-checkpoint daily driver, image `qwen38-flash-dgx:v0.34-extreme`)*: `MOE_BACKEND=marlin` (W4A16
   BF16-activation MoE), per-quant kernel routing (`b12x` for NVFP4 W4A16 +
   Cutlass for Block-FP8 side layers), online NVFP4 on target `lm_head` / 97
   HyperConnections / PLE `kv_proj` / MTP dense layers, online FP8 `embed_tokens`,
-  and a native C++17 compact 4-way CLOCK PLE row cache (`2048` MiB cap → 8.39M
-  rows ≈ 32 GiB OS page-cache equivalent, ~4.2 µs warm decode gather). Pass
+  and a native C++17 compact 4-way CLOCK PLE row cache (`2048` MiB cap). Pass
   `LANGUAGE_MODEL_ONLY=1` if you want to skip the ~856 MiB vision tower.
 - **`extreme-max`** *(cold-prefill priority)*: Same as `extreme-fast` with the
   stock `FLASHINFER_CUTLASS` W4A4 MoE backend to preserve peak cold long-context
@@ -110,25 +119,25 @@ enabled), three opt-in profiles in `profiles/` build on **vLLM 0.34.0**
 Measured on a single DGX Spark (NVIDIA GB10, `sm_121a`, exact code tokens,
 `tg128`, cold prefix):
 
-| Workload (500k ctx, `tg128`) | `v0.33 mtp-fast` baseline | `v0.33 extreme-fast` | `v0.34 extreme-fast` | `v0.33 extreme-max` |
-| --- | ---: | ---: | ---: | ---: |
-| Batch `1x` (`pp1024`) | 54.2 tok/s (`596 ms`) | **67.1–69.0 tok/s** (`526–534 ms`) | 63.3–64.4 tok/s (`515–531 ms`) | 63.0 tok/s (`513 ms`) |
-| Batch `2x` (`pp1024`) | 85.7 tok/s | 99.5–104.5 tok/s | **103.0 tok/s** (`823 ms`) | 92.0 tok/s |
-| Batch `4x` (`pp1024`) | 125.4 tok/s | 130.5–146.4 tok/s | 132.2 tok/s | **142.7 tok/s** |
-| `pp32768 / tg128` | 52.0 tok/s (`pp 3,110`) | 62.7 tok/s (`pp 2,798`) | **63.2 tok/s** (`pp 2,760`) | 61.6 tok/s (`pp 3,065`) |
-| `pp65536 / tg128` | 49.2 tok/s (`pp 3,282`) | **63.6 tok/s** (`pp 2,812`) | 61.6 tok/s (`pp 2,779`) | 58.7 tok/s (`pp 3,081`) |
-| `pp131072 / tg128` | 50.2 tok/s (`pp 3,177`) | 64.8 tok/s (`pp 2,732`) | **69.0 tok/s** (`pp 2,698`) | — |
-| `pp200000 / tg128` | 52.2 tok/s (`pp 3,081`) | 62.3 tok/s (`pp 2,664`) | **66.2 tok/s** (`pp 2,631`) | — |
-| Peak unified memory | 106.40 GB | 102.81 GB (−3.59 GB) | **100.86 GB (−5.54 GB)** | 104.55 GB (−1.85 GB) |
-| Weight load time | ~90 s | 89.2 s | **45.2 s (2.0× faster)** | ~89 s |
+| Workload (500k ctx, `tg128`) | `v0.33 mtp-fast` baseline | `v0.34 extreme-fast` (`MTP=3`) | **`v0.34 extreme-coding` (DFlash2-7)** |
+| --- | ---: | ---: | ---: |
+| Batch `1x` (`pp1024`) | 54.2 tok/s (`596 ms`) | 63.3–65.7 tok/s (`515–531 ms`) | **88.0 tok/s** (`92.7` @ `tg256`) |
+| Batch `2x` (`pp1024`) | 85.7 tok/s | 88.3–103.0 tok/s | **131.5 tok/s** |
+| Batch `4x` (`pp1024`) | 125.4 tok/s | 132.2–149.1 tok/s | **178.2 tok/s** (`189.6` @ `tg256`) |
+| `pp32768 / tg128` | 52.0 tok/s (`pp 3,110`) | 63.2–65.9 tok/s (`pp 2,760–2,807`) | **78.0 tok/s** (`pp 2,880`; `87.1` @ `tg256`) |
+| `pp65536 / tg128` | 49.2 tok/s (`pp 3,282`) | 61.6–63.9 tok/s (`pp 2,779–2,796`) | **72.2 tok/s** (`pp 2,896`) |
+| `pp131072 / tg128` | 50.2 tok/s (`pp 3,177`) | 67.8–69.0 tok/s (`pp 2,698–2,727`) | **76.5 tok/s** (`pp 2,834`) |
+| `pp200000 / tg128` | 52.2 tok/s (`pp 3,081`) | 66.2–66.3 tok/s (`pp 2,631–2,656`) | **73.6 tok/s** (`pp 2,773`) |
+| Peak unified memory | 106.40 GB | **100.86–102.87 GB** | 110.27 GB (`19 GiB` KV for DFlash2) |
+| Weight load time | ~90 s | **45.2 s (2.0× faster)** | **43.8 s** |
 
-Both `v0.33` and `v0.34` `extreme-fast` passed **6/6** on `bench_tool_json.py`
-and **6/6 (0 tool errors)** on `bench_swe_micro.py` (`v0.34.0` uses its native
-Qwen3 incremental parser and native integrated-GPU `copy_weight_` loader).
+`extreme-coding` passed **6/6** on `bench_tool_json.py`, **18/18 (0 tool errors
+across 114 tool calls)** on `bench_swe_micro.py`, and live vision image
+verification.
 
 ```bash
-./flash setup extreme-fast
-./flash serve extreme-fast
+./flash setup extreme-coding
+./flash serve extreme-coding
 ```
 
 ## Choosing a 1M-context profile
