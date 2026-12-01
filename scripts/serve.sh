@@ -246,7 +246,7 @@ fi
 # Older preview/v0.29 builds have different op names and patches.
 BASE="$(docker image inspect -f '{{index .Config.Labels "qwen38.base"}}' "$IMAGE" 2>/dev/null || true)"
 case "$BASE" in
-  v0.33) ;;
+  v0.33|v0.34) ;;
   *) echo "!! $IMAGE has unsupported base '${BASE:-missing or unlabeled}'; rebuild this recipe with ./flash setup"; exit 1 ;;
 esac
 

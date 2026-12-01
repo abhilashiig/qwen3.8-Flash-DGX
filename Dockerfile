@@ -1,17 +1,15 @@
-# Qwen3.8-Flash-Next on a DGX Spark — the official vLLM v0.33.0 image plus these patches:
+# Qwen3.8-Flash-Next on a DGX Spark — the official vLLM v0.34.0 image plus these patches:
 #   1 PLE mmap, 2 GB10 FLA fixes, 4 prefix-caching block_size fix, 5 exact top-k, 6 hybrid mode,
-#   8 deterministic top-k kernel, 10 reduced draft vocabulary, 12 Qwen tool preamble fix,
-#   13 quoted Qwen tool markers stay text, 14 MoE weight-load clone (#33), 15-18 the rest of weight
-#   loading (pread, chunked embedding copy, MTP name prefilter), 19 token identity and Responses output,
-#   20 isolate the MTP drafter from target auxiliary outputs, 21 schema-validated tool arguments,
-#   22 cover the served M-RoPE window in the target and MTP drafter, 23 dflash/DFlash2 drafter seam
-#   for Qwen4Exp (vllm#56088).
-# Upstream now: 3 (vllm#50729), 7 (vllm#55557), 9 (vllm#52775),
-# 11 (vllm#55513), 16 (vllm#58720). Older bases remain in git history.
+#   8 deterministic top-k kernel, 10 reduced draft vocabulary, 18 MTP name prefilter,
+#   20 isolate the MTP drafter from target auxiliary outputs, 22 cover the served M-RoPE window,
+#   23 dflash/DFlash2 drafter seam for Qwen4Exp (vllm#56088), 25 native C++17 PLE row cache,
+#   26 opt-in GB10/SM121 online quant & MoE hooks.
+# Upstream now: 3 (vllm#50729), 7 (vllm#55557), 9 (vllm#52775), 11 (vllm#55513),
+# 14/15/17 (integrated-GPU copy_weight_, vllm#58868), 16 (vllm#58720), Qwen3 incremental parser.
 #
-#   docker build -t qwen38-flash-dgx:v0.33 .
-FROM vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
-LABEL qwen38.base=v0.33
+#   docker build -t qwen38-flash-dgx:v0.34-extreme .
+FROM vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+LABEL qwen38.base=v0.34
 ARG SP=/usr/local/lib/python3.12/dist-packages
 ARG PKG=${SP}/vllm/models/qwen4_exp/nvidia
 ARG PLE=${PKG}/ngram_embedding.py
@@ -46,9 +44,9 @@ RUN cp ${MO} ${MO}.orig \
  && printf '\n\n# --- qwen38-flash-dgx: NVFP4 + blockwise-fp8 side layers (VLLM_FP8_HYBRID=1) ---\nfrom vllm_fp8_hybrid_modelopt import apply as _fp8_hybrid_apply\n_fp8_hybrid_apply()\n' >> ${MO} \
  && python3 -c "import ast; ast.parse(open('${MO}').read()); print('modelopt.py hooked OK')" \
  && cp ${QSA} ${QSA}.orig \
- && sed -i 's/quant_config=model\.without_modelopt_fp4(quant_config)/quant_config=_fp8_hybrid_excluded(quant_config)/' ${QSA} \
+ && sed -i 's/model\.without_modelopt_fp4(quant_config)/_fp8_hybrid_excluded(quant_config)/g' ${QSA} \
  && sed -i 's/^from \. import model$/from . import model\nfrom vllm_fp8_hybrid_modelopt import excluded_quant_config as _fp8_hybrid_excluded, qsa_requires_separate_projections as _fp8_hybrid_separate_qsa/' ${QSA} \
- && sed -i 's/self.fuse_indexer_projection = vllm_config.lora_config is None/self.fuse_indexer_projection = (vllm_config.lora_config is None and not _fp8_hybrid_separate_qsa(quant_config, prefix))/' ${QSA} \
+ && sed -i 's/self\.fuse_indexer_projection = vllm_config\.lora_config is None/self.fuse_indexer_projection = vllm_config.lora_config is None and not _fp8_hybrid_separate_qsa(quant_config, prefix)/' ${QSA} \
  && grep -q '_fp8_hybrid_separate_qsa(quant_config, prefix)' ${QSA} && grep -q "_fp8_hybrid_excluded(quant_config)" ${QSA} && grep -q "^from vllm_fp8_hybrid_modelopt import" ${QSA} \
  && python3 -c "import ast; ast.parse(open('${QSA}').read()); print('qsa.py hooked OK')"
 
@@ -80,23 +78,15 @@ COPY src/patch_mtp_draft_vocab.py /tmp/patch_mtp_draft_vocab.py
 COPY src/draft_vocab_65536.npy /opt/llm/draft_vocab_65536.npy
 RUN python3 /tmp/patch_mtp_draft_vocab.py ${PKG}/mtp.py && rm /tmp/patch_mtp_draft_vocab.py
 
-# --- 14. MoE weight loading: clone the mmap view before the H2D copy (VLLM_LOAD_CLONE=0 disables) ---
-# PR #33 (@Willian-Zhang): the two call sites in routed_experts.py; byte-identical weights.
-COPY src/patch_moe_load_clone.py /tmp/patch_moe_load_clone.py
-RUN python3 /tmp/patch_moe_load_clone.py ${SP} && rm /tmp/patch_moe_load_clone.py
-
-# --- 15-18. The rest of weight loading (docs/HOW-IT-WORKS.md, "The rest of weight loading") ---
-# 15: pread tensors <= 64 MiB into ordinary memory, not mmap views; never the PLE table (needs 14).
+# --- 14-18. Weight loading ---
+# 14/15/17: integrated-GPU page-fault staging (copy_weight_) is native upstream in v0.34 (vllm#58868).
 # 16: indexed expert-name matching is native upstream since v0.31.
-# 17: embed_tokens / lm_head copied to the GPU in 64 MiB pieces via ordinary memory.
 # 18: the MTP drafter skips non-MTP tensors by name before they are read.
-COPY src/patch_load_pread.py src/patch_embed_chunked_copy.py \
-     src/patch_mtp_name_prefilter.py /tmp/
-RUN python3 /tmp/patch_load_pread.py ${SP} \
+COPY src/patch_mtp_name_prefilter.py /tmp/
+RUN grep -q 'def copy_weight_' ${SP}/vllm/model_executor/utils.py \
  && grep -q 'mapping_by_expert = _index_expert_mapping' ${SP}/vllm/model_executor/layers/fused_moe/routed_experts.py \
- && python3 /tmp/patch_embed_chunked_copy.py ${SP} && python3 /tmp/patch_mtp_name_prefilter.py ${SP} \
- && rm /tmp/patch_load_pread.py /tmp/patch_embed_chunked_copy.py \
-       /tmp/patch_mtp_name_prefilter.py
+ && python3 /tmp/patch_mtp_name_prefilter.py ${SP} \
+ && rm /tmp/patch_mtp_name_prefilter.py
 
 # --- 20. Routed-expert auxiliary outputs belong to the target, not MTP (issue #55) ---
 # Diagnosis/fix reported by @rp-tn. Keep target capture enabled; clear only the draft copy.
@@ -121,20 +111,6 @@ RUN python3 /tmp/patch_dflash_qwen4exp.py ${SP} && rm /tmp/patch_dflash_qwen4exp
 
 # Advertise DFlash only after patch 23 has applied successfully (issue #64).
 LABEL qwen38.dflash=1
-
-# --- 12, 13, 19, 21. Qwen tool parsing, token identity and Responses events ---
-# Rebase these fixes together on the upstream 0.33 incremental parser.
-COPY src/patches/qwen-parser-v033.patch /tmp/qwen-parser-v033.patch
-RUN cd ${SP} && patch --batch --forward --fuzz=0 -p1 < /tmp/qwen-parser-v033.patch \
- && python3 -c "import ast, jsonschema, referencing; ast.parse(open('${SP}/vllm/parser/engine/argument_validation.py').read())" \
- && rm /tmp/qwen-parser-v033.patch
-
-# --- 24. Opt-in boundary-split prefix reuse (v0.33 only) ---
-# Hash guard rejects upstream drift. Inert unless VLLM_DGX_SPLIT_PREFILL=1.
-# Kept last so the existing recipe's cached build layers can be reused.
-COPY src/prefix_cache_boundaries/ /opt/dgx-prefix-boundaries/
-RUN python3 /opt/dgx-prefix-boundaries/apply_patch.py ${SP}/vllm/model_executor/layers/mamba/abstract.py
-LABEL dgx.prefix-boundaries="opt-in-v1"
 
 # --- 25. Native C++17 compact 4-way PLE row cache (VLLM_PLE_MMAP_CACHE_MB > 0) ---
 COPY src/ple_cache_ext.cpp /opt/llm/ple_cache/ple_cache_ext.cpp
