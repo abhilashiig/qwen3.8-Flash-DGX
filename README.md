@@ -43,7 +43,7 @@ shared network, use an authenticated gateway or set vLLM's `--api-key`. See
 | What you need | Profile |
 | --- | --- |
 | General serving up to 500k tokens | `default` / `mtp-fast` |
-| Fastest coding & solo/batch decode at 500k (Marlin MoE + FP8 DFlash2-7 + hybrid `b12x`/Cutlass FP8 + Lemire C++ PLE cache, vision enabled) | `extreme-coding` |
+| Fastest real-world coding & general decode at 500k (Marlin W4A16 MoE + W8A16 Marlin FP8 side + online NVFP4 MTP MoE + 3 GiB Lemire C++ PLE cache, vision enabled) | `extreme-coding` |
 | Fastest single-checkpoint MTP decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
 | Cold-prefill & 4x-batch priority at 500k (FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-max` |
 | 100% lossless at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes, vision enabled) | `extreme-lossless` |
@@ -94,16 +94,22 @@ recreate the container. Existing prepared hybrid checkpoints can be reused.
 For single-GB10 serving at **500k context** (vision enabled), four opt-in
 profiles in `profiles/` build on **vLLM 0.34.0** (`torch 2.14.0+cu130`):
 
-- **`extreme-coding`** *(recommended for coding, image `qwen38-flash-dgx:v0.34-extreme-coding`)*:
-  Builds on `extreme-fast` with **DFlash2 parallel block-diffusion drafting**
-  (`DRAFT_TOKENS=7`, online FP8 on all 32 DFlash2 BF16 dense layers — 100%
-  lossless via target verification), `--attention-config.use_trtllm_attention=false`
-  (works around v0.34's FlashInfer XQA sliding-window bug past 2048 tokens),
-  hybrid `b12x` decode / Cutlass prefill Block-FP8 dispatch, and a Lemire
-  fast-range C++17 PLE row cache (`2048` MiB → **12.76M rows** ≈ 48.7 GiB
-  page-cache equivalent, +52% capacity in the same budget, parallel multi-miss
-  gather). Requires the one-time `./flash setup extreme-coding` (downloads
-  `incoai/Qwen3.8-Flash-Next-DFlash2`, ~1.15 GiB).
+- **`extreme-coding`** *(recommended real-world coding & daily driver, image `qwen38-flash-dgx:v0.34-extreme-coding`)*:
+  Builds on `extreme-fast` (`MOE_BACKEND=marlin`, `MTP=3`, vision enabled, 500k
+  ctx) with three 100% lossless real-world decode upgrades — no extra draft
+  checkpoint needed:
+  1. **`SIDE_FP8_MARLIN=1` (`SIDE_FP8_MARLIN_SKIP_SUBSTRS=in_proj_qkvz`)**:
+     Runs 156 of the loaded 128×128 Block-FP8 dense side layers (`out_proj`,
+     `qkv_proj`, `o_proj`, `shared_expert`) through **Marlin W8A16 FP8**
+     (keeps activations in BF16 — higher precision than W8A8 Cutlass — while
+     skipping `in_proj_qkvz` to preserve long-context prefill speed).
+  2. **`MTP_MOE_NVFP4=1`**: Online-quantizes the MTP drafter's 512 Block-FP8
+     experts to **NVFP4 W4A16 Marlin** during weight loading (`2,401 -> 1,350 MiB`,
+     `-1.05 GiB` VRAM freed, `1.47×` faster MTP MoE, 100% lossless via target
+     verification).
+  3. **3 GiB Lemire fast-range C++17 PLE row cache (`PLE_CACHE_MB=3072`)**:
+     Reinvests the freed VRAM into **19.15M cached PLE rows** (`~73 GiB` OS
+     page-cache equivalent, `87.2%` warm hit rate, parallel multi-miss gather).
 - **`extreme-fast`** *(single-checkpoint daily driver, image `qwen38-flash-dgx:v0.34-extreme`)*: `MOE_BACKEND=marlin` (W4A16
   BF16-activation MoE), per-quant kernel routing (`b12x` for NVFP4 W4A16 +
   Cutlass for Block-FP8 side layers), online NVFP4 on target `lm_head` / 97
@@ -116,24 +122,25 @@ profiles in `profiles/` build on **vLLM 0.34.0** (`torch 2.14.0+cu130`):
 - **`extreme-lossless`** *(100% lossless)*: C++ PLE row cache + NVFP4 MTP dense/head
   with stock MoE and zero target-weight quantization.
 
-Measured on a single DGX Spark (NVIDIA GB10, `sm_121a`, exact code tokens,
-`tg128`, cold prefix):
+Measured on a single DGX Spark (NVIDIA GB10, `sm_121a`, 500k context, vision
+enabled, matched 6-task real-world coding & prose streaming suite at `T=0.0`:
+Rust Hello World no-think/think, Python async rate limiter, Go concurrency debug
+think, DB MVCC prose, Rust parallel CLI):
 
-| Workload (500k ctx, `tg128`) | `v0.33 mtp-fast` baseline | `v0.34 extreme-fast` (`MTP=3`) | **`v0.34 extreme-coding` (DFlash2-7)** |
+| Real-World Metric (500k ctx, vision ON) | `v0.34 extreme-fast` (`MTP=3`) | **`v0.34 extreme-coding` (`MTP=3`)** | Change |
 | --- | ---: | ---: | ---: |
-| Batch `1x` (`pp1024`) | 54.2 tok/s (`596 ms`) | 63.3–65.7 tok/s (`515–531 ms`) | **88.0 tok/s** (`92.7` @ `tg256`) |
-| Batch `2x` (`pp1024`) | 85.7 tok/s | 88.3–103.0 tok/s | **131.5 tok/s** |
-| Batch `4x` (`pp1024`) | 125.4 tok/s | 132.2–149.1 tok/s | **178.2 tok/s** (`189.6` @ `tg256`) |
-| `pp32768 / tg128` | 52.0 tok/s (`pp 3,110`) | 63.2–65.9 tok/s (`pp 2,760–2,807`) | **78.0 tok/s** (`pp 2,880`; `87.1` @ `tg256`) |
-| `pp65536 / tg128` | 49.2 tok/s (`pp 3,282`) | 61.6–63.9 tok/s (`pp 2,779–2,796`) | **72.2 tok/s** (`pp 2,896`) |
-| `pp131072 / tg128` | 50.2 tok/s (`pp 3,177`) | 67.8–69.0 tok/s (`pp 2,698–2,727`) | **76.5 tok/s** (`pp 2,834`) |
-| `pp200000 / tg128` | 52.2 tok/s (`pp 3,081`) | 66.2–66.3 tok/s (`pp 2,631–2,656`) | **73.6 tok/s** (`pp 2,773`) |
-| Peak unified memory | 106.40 GB | **100.86–102.87 GB** | 110.27 GB (`19 GiB` KV for DFlash2) |
-| Weight load time | ~90 s | **45.2 s (2.0× faster)** | **43.8 s** |
+| Run 1 Cold — Mean Decode (Weighted) | 60.69 (60.02w) tok/s | **60.96 (60.61w) tok/s** | +0.6 tok/s |
+| Run 2 Warm — Mean Decode (Weighted) | 62.30 (61.78w) tok/s | **62.60 (62.38w) tok/s** | +0.6 tok/s |
+| Run 3 Hot — Mean Decode (Weighted) | 62.69 (61.82w) tok/s | **63.61 (62.85w) tok/s** | **+1.0 tok/s (+1.7%)** |
+| Run 3 Hot — Mean E2E | 61.48 tok/s | **62.33 tok/s** | **+0.85 tok/s** |
+| Hot `python_ratelimit` / `rust_cli` | 73.96 / 71.41 tok/s | **77.70 / 71.46 tok/s** | **+5.1% / parity** |
+| Hot `rust_hello_t` / `go_debug_t` (think) | 62.71 / 50.28 tok/s | **64.34 / 53.17 tok/s** | **+2.6% / +5.7%** |
+| 35.8k-tok prefill speed | ~2,650 tok/s | **2,575 tok/s** (`13.9s`) | preserved |
+| Loaded model weights VRAM | 74.00 GiB | **72.95 GiB** | **-1.05 GiB** |
+| Hot PLE cache hit rate | 77.0% (`8.39M` rows) | **87.2% (`19.15M` rows)** | **+10.2 pp** |
 
-`extreme-coding` passed **6/6** on `bench_tool_json.py`, **18/18 (0 tool errors
-across 114 tool calls)** on `bench_swe_micro.py`, and live vision image
-verification.
+`extreme-coding` passed **6/6** on `bench_tool_json.py`, **18/18 (0 tool errors)**
+on `bench_swe_micro.py`, and live vision image verification (`Red`).
 
 ```bash
 ./flash setup extreme-coding

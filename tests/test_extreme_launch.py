@@ -83,14 +83,18 @@ class ExtremeLaunchTest(LaunchTest):
         docker_part = args[:args.index("test-image")]
         vllm_part = args[args.index("test-image"):]
         self.assertEqual(vllm_part[vllm_part.index("--moe-backend") + 1], "marlin")
-        self.assertIn("--attention-config.use_trtllm_attention=false", vllm_part)
-        self.assertIn("VLLM_DFLASH_QUANT=fp8", docker_part)
-        self.assertIn("VLLM_FP8_HYBRID_DISPATCH=1", docker_part)
-        self.assertIn("VLLM_PLE_MMAP_CACHE_MB=2048", docker_part)
+        kcfg = json.loads(vllm_part[vllm_part.index("--kernel-config") + 1])
+        self.assertEqual(kcfg["linear_backend_per_quant"]["nvfp4_w4a16"], "b12x")
+        self.assertIn("VLLM_MTP_MOE_NVFP4=1", docker_part)
+        self.assertIn("VLLM_MTP_DENSE_QUANT=nvfp4", docker_part)
+        self.assertIn("VLLM_SIDE_FP8_MARLIN=1", docker_part)
+        self.assertIn("VLLM_SIDE_FP8_MARLIN_SKIP_SUBSTRS=in_proj_qkvz", docker_part)
+        self.assertIn("VLLM_PLE_MMAP_CACHE_MB=3072", docker_part)
+        self.assertFalse(any(a.startswith("VLLM_FP8_HYBRID_DISPATCH=") for a in docker_part))
         self.assertNotIn("--language-model-only", vllm_part)
         spec = json.loads(vllm_part[vllm_part.index("--speculative-config") + 1])
-        self.assertEqual(spec["method"], "dflash")
-        self.assertEqual(spec["num_speculative_tokens"], 7)
+        self.assertEqual(spec["method"], "mtp")
+        self.assertEqual(spec["num_speculative_tokens"], 3)
 
 
 if __name__ == "__main__":

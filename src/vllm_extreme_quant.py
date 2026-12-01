@@ -7,7 +7,16 @@
   VLLM_MTP_DENSE_QUANT=fp8|nvfp4        Online-quantize MTP drafter BF16 dense layers
                                         (self_attn, hc, fc, shared_expert: 170 MiB x K -> 48-85 MiB x K;
                                         100% lossless because target verifies every draft token).
+  VLLM_MTP_MOE_NVFP4=1                  Online-quantize MTP drafter's 2.4 GiB Block-FP8 MoE
+                                        experts to NVFP4 W4A16 (MARLIN) in-place during
+                                        process_weights_after_loading (~1.2 GiB VRAM saved,
+                                        1.47x faster MTP MoE, 100% lossless on target output).
   VLLM_SIDE_EXTRA_QUANT=fp8|nvfp4       Online-quantize PLE kv_proj + QSA indexer.index_qk_proj (~100 MiB).
+  VLLM_SIDE_FP8_MARLIN=1                Run loaded 128x128 blockwise-FP8 dense side layers via
+                                        W8A16 Marlin FP8 (keeps activations in BF16; 100% lossless,
+                                        faster small-M decode on GB10 than W8A8 Cutlass).
+  VLLM_SIDE_FP8_MARLIN_SKIP_SUBSTRS=... Comma-separated prefix substrings to keep on Cutlass
+                                        (e.g. 'in_proj_qkvz' to preserve long-prefill speed).
   VLLM_SIDE_FP8_TO_NVFP4=1              Re-quantize blockwise-FP8 dense side layers (2.71 GiB) to
                                         NVFP4 W4A16 (B12xNvFp4W4A16LinearKernel, ~1.44 GiB) in-place
                                         during process_weights_after_loading (zero disk changes).
@@ -427,6 +436,78 @@ def make_block_fp8_to_nvfp4_method(fp8_cfg):
 
 
 # ---------------------------------------------------------------------------
+# Blockwise-FP8 -> W8A16 Marlin FP8 method (100% lossless, BF16 activations)
+# ---------------------------------------------------------------------------
+def make_block_fp8_marlin_method(fp8_cfg):
+    """Return a LinearMethodBase that loads 128x128 blockwise-FP8 weights from
+    disk using vLLM's standard Fp8LinearMethod, then repacks them in-place for
+    Marlin W8A16 FP8 (zero extra VRAM, BF16 activations, faster small-M decode
+    on GB10 than Cutlass W8A8 block-FP8)."""
+    from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
+        apply_fp8_marlin_linear,
+        prepare_fp8_layer_for_marlin,
+    )
+
+    class BlockFp8MarlinW8A16Method(Fp8LinearMethod):
+        def __init__(self, quant_config):
+            super().__init__(quant_config)
+            self._use_marlin = False
+
+        def process_weights_after_loading(self, layer: nn.Module) -> None:
+            if getattr(layer, "_extreme_marlin_fp8_done", False):
+                return
+            w = getattr(layer, "weight", None)
+            scale_inv = getattr(layer, "weight_scale_inv", None)
+            block_size = getattr(self.quant_config, "weight_block_size", None)
+            if (
+                w is None
+                or scale_inv is None
+                or block_size is None
+                or list(block_size) != [128, 128]
+                or w.dtype != torch.float8_e4m3fn
+            ):
+                super().process_weights_after_loading(layer)
+                return
+            out_f, in_f = int(w.shape[0]), int(w.shape[1])
+            if (out_f % 128 != 0) or (in_f % 128 != 0):
+                super().process_weights_after_loading(layer)
+                return
+
+            layer.output_size_per_partition = out_f
+            layer.input_size_per_partition = in_f
+            if not hasattr(layer, "params_dtype"):
+                layer.params_dtype = torch.bfloat16
+            if not hasattr(layer, "orig_dtype"):
+                layer.orig_dtype = layer.params_dtype
+            layer.weight_block_size = [128, 128]
+            prepare_fp8_layer_for_marlin(layer, size_k_first=False)
+            self._use_marlin = True
+            layer._extreme_marlin_fp8_done = True
+
+        def apply(
+            self,
+            layer: nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if self._use_marlin:
+                return apply_fp8_marlin_linear(
+                    input=x,
+                    weight=layer.weight,
+                    weight_scale=layer.weight_scale_inv,
+                    workspace=getattr(layer, "workspace", None),
+                    size_n=layer.output_size_per_partition,
+                    size_k=layer.input_size_per_partition,
+                    bias=bias,
+                    use_fp32_reduce=True,
+                )
+            return super().apply(layer, x, bias)
+
+    return BlockFp8MarlinW8A16Method(fp8_cfg)
+
+
+# ---------------------------------------------------------------------------
 # Online FP8 embed_tokens (row lookup -> dequant, saves ~605 MiB VRAM)
 # ---------------------------------------------------------------------------
 def _make_fp8_embed_method():
@@ -646,6 +727,174 @@ def apply_model() -> None:
         mcls._extreme_topk_patched = True
 
 
+def _install_mtp_moe_nvfp4(layer: nn.Module) -> bool:
+    """Wrap an MTP RoutedExperts module's Fp8MoEMethod so its 2.4 GiB Block-FP8
+    experts are quantized online to NVFP4 W4A16 (MARLIN) during
+    process_weights_after_loading (~1.2 GiB VRAM saved, 100% lossless on target)."""
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+
+    if not isinstance(layer, RoutedExperts):
+        return False
+    qm = getattr(layer, "quant_method", None)
+    if not isinstance(qm, Fp8MoEMethod) or not getattr(qm, "block_quant", False):
+        return False
+    if getattr(qm, "_extreme_mtp_moe_nvfp4_wrapped", False):
+        return False
+
+    orig_process = qm.process_weights_after_loading
+
+    def _process_fp8_to_nvfp4_marlin(moe_layer: RoutedExperts) -> None:
+        if getattr(moe_layer, "_extreme_mtp_moe_nvfp4_done", False):
+            return
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
+        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+            NvFp4MoeBackend,
+            convert_to_nvfp4_moe_kernel_format,
+            make_nvfp4_moe_kernel,
+            make_nvfp4_moe_quant_config,
+        )
+        from vllm.model_executor.layers.quantization.online.lm_head import _quantize_nvfp4
+        from vllm.model_executor.utils import replace_parameter, retire_parameter
+
+        scale_name = qm.weight_scale_name
+        w13_fp8 = moe_layer.w13_weight.data
+        w2_fp8 = moe_layer.w2_weight.data
+        w13_sinv = getattr(moe_layer, f"w13_{scale_name}", None)
+        w2_sinv = getattr(moe_layer, f"w2_{scale_name}", None)
+        bs = getattr(qm, "weight_block_size", None)
+        if w13_sinv is None or w2_sinv is None or not bs:
+            orig_process(moe_layer)
+            return
+
+        bs_n, bs_k = int(bs[0]), int(bs[1])
+        dev = w13_fp8.device
+        E, N13, K13 = int(w13_fp8.shape[0]), int(w13_fp8.shape[1]), int(w13_fp8.shape[2])
+        _, N2, K2 = int(w2_fp8.shape[0]), int(w2_fp8.shape[1]), int(w2_fp8.shape[2])
+        orig_bytes = (
+            w13_fp8.nbytes + w2_fp8.nbytes + w13_sinv.data.nbytes + w2_sinv.data.nbytes
+        )
+
+        # Quantize expert-by-expert into compact NVFP4 buffers (tiny ~20 MiB peak temp).
+        w13_q = torch.empty((E, N13, K13 // 2), dtype=torch.uint8, device=dev)
+        w13_s = torch.empty((E, N13, K13 // 16), dtype=torch.float8_e4m3fn, device=dev)
+        w13_gs = torch.empty((E,), dtype=torch.float32, device=dev)
+        w2_q = torch.empty((E, N2, K2 // 2), dtype=torch.uint8, device=dev)
+        w2_s = torch.empty((E, N2, K2 // 16), dtype=torch.float8_e4m3fn, device=dev)
+        w2_gs = torch.empty((E,), dtype=torch.float32, device=dev)
+
+        nb13, kb13 = N13 // bs_n, K13 // bs_k
+        nb2, kb2 = N2 // bs_n, K2 // bs_k
+        s13_all = w13_sinv.data
+        s2_all = w2_sinv.data
+        for e in range(E):
+            blk13 = w13_fp8[e].view(nb13, bs_n, kb13, bs_k).float() * s13_all[e].float()[:, None, :, None]
+            p, sc, gs = _quantize_nvfp4(blk13.view(N13, K13).to(torch.bfloat16))
+            w13_q[e] = p
+            w13_s[e] = sc
+            w13_gs[e] = gs.squeeze()
+            del blk13, p, sc, gs
+
+            blk2 = w2_fp8[e].view(nb2, bs_n, kb2, bs_k).float() * s2_all[e].float()[:, None, :, None]
+            p, sc, gs = _quantize_nvfp4(blk2.view(N2, K2).to(torch.bfloat16))
+            w2_q[e] = p
+            w2_s[e] = sc
+            w2_gs[e] = gs.squeeze()
+            del blk2, p, sc, gs
+
+        # Free 2.4 GiB FP8 expert weights BEFORE Marlin repacking so no old
+        # storage remains pinned (replace_parameter keeps old storage if smaller).
+        del w13_fp8, w2_fp8, s13_all, s2_all, w13_sinv, w2_sinv
+        for attr in (
+            "w13_weight",
+            "w2_weight",
+            f"w13_{scale_name}",
+            f"w2_{scale_name}",
+            "w13_input_scale",
+            "w2_input_scale",
+        ):
+            if hasattr(moe_layer, attr):
+                delattr(moe_layer, attr)
+
+        if not hasattr(moe_layer, "params_dtype"):
+            moe_layer.params_dtype = getattr(moe_layer, "orig_dtype", torch.bfloat16)
+        if not hasattr(moe_layer, "orig_dtype"):
+            moe_layer.orig_dtype = moe_layer.params_dtype
+
+        (
+            w13_m,
+            w13_sm,
+            w13_gm,
+            _a13,
+            w2_m,
+            w2_sm,
+            w2_gm,
+            _a2,
+        ) = convert_to_nvfp4_moe_kernel_format(
+            nvfp4_backend=NvFp4MoeBackend.MARLIN,
+            layer=moe_layer,
+            w13=w13_q,
+            w13_scale=w13_s,
+            w13_scale_2=w13_gs,
+            a13_scale=None,
+            w2=w2_q,
+            w2_scale=w2_s,
+            w2_scale_2=w2_gs,
+            a2_scale=None,
+            is_act_and_mul=qm.moe.is_act_and_mul,
+            use_a16=True,
+        )
+        del w13_q, w13_s, w13_gs, w2_q, w2_s, w2_gs
+
+        replace_parameter(moe_layer, "w13_weight", w13_m)
+        replace_parameter(moe_layer, "w13_weight_scale", w13_sm)
+        replace_parameter(moe_layer, "w13_weight_scale_2", w13_gm)
+        replace_parameter(moe_layer, "w2_weight", w2_m)
+        replace_parameter(moe_layer, "w2_weight_scale", w2_sm)
+        replace_parameter(moe_layer, "w2_weight_scale_2", w2_gm)
+
+        moe_quant_config = make_nvfp4_moe_quant_config(
+            backend=NvFp4MoeBackend.MARLIN,
+            w13_scale=moe_layer.w13_weight_scale,
+            w2_scale=moe_layer.w2_weight_scale,
+            w13_scale_2=moe_layer.w13_weight_scale_2,
+            w2_scale_2=moe_layer.w2_weight_scale_2,
+            a13_scale=None,
+            a2_scale=None,
+            swiglu_limit=getattr(moe_layer, "swiglu_limit", None),
+            swiglu_alpha=getattr(moe_layer, "swiglu_alpha", None),
+            swiglu_beta=getattr(moe_layer, "swiglu_beta", None),
+            layer=moe_layer,
+            use_a16=True,
+        )
+        qm.moe_quant_config = moe_quant_config
+        qm.moe_kernel = make_nvfp4_moe_kernel(
+            moe_quant_config=moe_quant_config,
+            moe_config=qm.moe,
+            experts_cls=MarlinExperts,
+            backend=NvFp4MoeBackend.MARLIN,
+            routing_tables=moe_layer._expert_routing_tables(),
+            per_token_activation=False,
+        )
+        qm.moe_kernel.fused_experts.keep_constants(moe_layer)
+        qm.moe_kernel.fused_experts.process_weights_after_loading(moe_layer)
+        moe_layer._extreme_mtp_moe_nvfp4_done = True
+        new_bytes = (
+            w13_m.nbytes + w13_sm.nbytes + w13_gm.nbytes
+            + w2_m.nbytes + w2_sm.nbytes + w2_gm.nbytes
+        )
+        logger.info(
+            "extreme_quant: MTP MoE Block-FP8 -> online NVFP4 W4A16 MARLIN (%d experts: %.0f -> %.0f MiB, 100%% lossless)",
+            E,
+            orig_bytes / (1 << 20),
+            new_bytes / (1 << 20),
+        )
+
+    qm.process_weights_after_loading = _process_fp8_to_nvfp4_marlin
+    qm._extreme_mtp_moe_nvfp4_wrapped = True
+    return True
+
+
 def apply_mtp() -> None:
     from dataclasses import replace as _dc_replace
     from vllm.models.qwen4_exp.nvidia import mtp as mtp_mod
@@ -674,7 +923,8 @@ def apply_mtp() -> None:
         mtp_mod._extreme_draft_cfg_patched = True
 
     mtp_mode = _norm_mode("VLLM_MTP_DENSE_QUANT")
-    if not mtp_mode:
+    mtp_moe_nvfp4 = _env_bool("VLLM_MTP_MOE_NVFP4")
+    if not mtp_mode and not mtp_moe_nvfp4:
         return
 
     cls = mtp_mod.Qwen4ExpMultiTokenPredictor
@@ -685,7 +935,12 @@ def apply_mtp() -> None:
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         orig_init(self, vllm_config=vllm_config, prefix=prefix)
         patched = 0
+        moe_patched = 0
         for name, mod in self.named_modules():
+            if mtp_moe_nvfp4 and _install_mtp_moe_nvfp4(mod):
+                moe_patched += 1
+            if not mtp_mode:
+                continue
             # Skip tiny MoE router gate & anything already quantized (e.g. routed experts).
             if name.endswith(".gate") or name.endswith(".shared_expert_gate"):
                 continue
@@ -693,10 +948,16 @@ def apply_mtp() -> None:
                 patched += 1
             if hasattr(mod, "_use_hc_down_silu"):
                 mod._use_hc_down_silu = False
-        logger.info(
-            "extreme_quant: quantized %d MTP drafter dense linears -> online %s (100%% lossless)",
-            patched, mtp_mode,
-        )
+        if patched:
+            logger.info(
+                "extreme_quant: quantized %d MTP drafter dense linears -> online %s (100%% lossless)",
+                patched, mtp_mode,
+            )
+        if moe_patched:
+            logger.info(
+                "extreme_quant: hooked %d MTP RoutedExperts module(s) for online FP8 -> NVFP4 MARLIN",
+                moe_patched,
+            )
 
     cls.__init__ = __init__
     cls._extreme_mtp_patched = True

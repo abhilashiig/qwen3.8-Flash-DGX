@@ -131,6 +131,19 @@ def _patch(cfg_cls) -> None:
                             st, prefix,
                         )
                     return make_block_fp8_to_nvfp4_method(fp8_cfg)
+            if os.environ.get("VLLM_SIDE_FP8_MARLIN", "0").strip().lower() in ("1", "true", "yes"):
+                skip_raw = os.environ.get("VLLM_SIDE_FP8_MARLIN_SKIP_SUBSTRS", "").strip()
+                skips = [s.strip() for s in skip_raw.split(",") if s.strip()]
+                if not any(s in prefix for s in skips):
+                    from vllm_extreme_quant import make_block_fp8_marlin_method
+                    st = self.__dict__.setdefault("_marlin_side_count", 0) + 1
+                    self.__dict__["_marlin_side_count"] = st
+                    if st in (1, 50, 100, 150, 156, 192, 200):
+                        logger.info(
+                            "fp8 hybrid -> marlin W8A16: %d fused modules dispatched so far (e.g. %s)",
+                            st, prefix,
+                        )
+                    return make_block_fp8_marlin_method(fp8_cfg)
             if os.environ.get("VLLM_FP8_HYBRID_DISPATCH", "0").strip().lower() in ("1", "true", "yes"):
                 from vllm_extreme_quant import make_hybrid_b12x_cutlass_block_fp8_method
                 st = self.__dict__.setdefault("_hybrid_disp_count", 0) + 1
