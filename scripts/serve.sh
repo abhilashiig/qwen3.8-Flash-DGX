@@ -32,6 +32,7 @@
 #                     template only takes xhigh/medium/low and 400s the rest, including Claude Code's "high"
 #   LOG_REQUESTS=0    1 = log every prompt and output (--enable-log-requests --enable-log-outputs, DEBUG on
 #                     vLLM's request logger only) for tools/vllm_watch.py. Debugging only: privacy + unbounded logs
+#   PER_REQUEST_METRICS=1  1 = --enable-per-request-metrics (include per-request timing metrics in API responses)
 #   SERVED_MODEL_NAME=qwen3.8-flash-next   model name exposed by the OpenAI-compatible API
 #   PORT=18300        host port for the API
 #   CTX=262144        max context length (native). With YARN=1 up to ~500000 (see README)
@@ -90,6 +91,7 @@ MADVISE="${MADVISE:-random}"
 FAST_ROWS="${FAST_ROWS:-0}"
 EFFORT_ALIAS="${EFFORT_ALIAS:-1}"
 LOG_REQUESTS="${LOG_REQUESTS:-0}"
+PER_REQUEST_METRICS="${PER_REQUEST_METRICS:-1}"
 PORT="${PORT:-18300}"
 CTX="${CTX:-262144}"
 YARN="${YARN:-0}"
@@ -412,6 +414,8 @@ JSON
 fi
 PC_ARG=--no-enable-prefix-caching
 [ "$PREFIX_CACHE" = 1 ] && PC_ARG=--enable-prefix-caching
+PER_REQ_METRICS_ARGS=()
+[ "$PER_REQUEST_METRICS" = 1 ] && PER_REQ_METRICS_ARGS=(--enable-per-request-metrics)
 
 # PROM_MULTIPROC=1 (opt-in): the vllm:ple_mmap_* counters (src/vllm_ple_mmap.py) live in the
 # EngineCore process. vLLM only puts prometheus_client into multiprocess mode for
@@ -493,7 +497,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
   "$SNAP_IN" --served-model-name "$SERVED_MODEL_NAME" \
     --host 0.0.0.0 --port 8000 --load-format safetensors \
     --max-model-len "$CTX" --max-num-seqs "$SEQS" --gpu-memory-utilization "$GPU_MEM" \
-    $PC_ARG --enable-prompt-tokens-details --enable-chunked-prefill --max-num-batched-tokens "$BATCH_TOKENS" \
+    $PC_ARG --enable-prompt-tokens-details "${PER_REQ_METRICS_ARGS[@]}" --enable-chunked-prefill --max-num-batched-tokens "$BATCH_TOKENS" \
     $CC \
     "${AUTOTUNE_ARGS[@]}" "${EXTREME_ARGS[@]}" \
     --kv-cache-dtype "$KV_DTYPE" ${KV_CACHE_MEM:+--kv-cache-memory-bytes "$KV_CACHE_MEM"} \
