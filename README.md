@@ -43,6 +43,10 @@ shared network, use an authenticated gateway or set vLLM's `--api-key`. See
 | What you need | Profile |
 | --- | --- |
 | General serving up to 500k tokens | `default` / `mtp-fast` |
+| Fastest real-world coding & general decode at 500k with full prefill speed (Marlin W4A16 MoE + Cutlass FP8 side + online NVFP4 MTP MoE + 3 GiB Lemire C++ PLE cache, vision enabled) | `extreme-coding` |
+| Fastest single-checkpoint MTP decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
+| Cold-prefill & 4x-batch priority at 500k (FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-max` |
+| 100% lossless at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes, vision enabled) | `extreme-lossless` |
 | Faster greedy and sampled solo decode near 1M | `dflash-1m` |
 | More shared KV capacity at 1M | `mtp4-1m` |
 | Shorter interruptions to active streams during long prefills | `shared` |
@@ -84,6 +88,61 @@ See the [port notes and workload measurements](docs/VLLM-033.md).
 
 After updating the checkout, run `./flash setup`, then `./flash serve` to
 recreate the container. Existing prepared hybrid checkpoints can be reused.
+
+## GB10 extreme optimization profiles
+
+For single-GB10 serving at **500k context** (vision enabled), four opt-in
+profiles in `profiles/` build on **vLLM 0.34.0** (`torch 2.14.0+cu130`):
+
+- **`extreme-coding`** *(recommended real-world coding & daily driver, image `qwen38-flash-dgx:v0.34-extreme-coding`)*:
+  Builds on `extreme-fast` (`MOE_BACKEND=marlin`, `MTP=3`, Cutlass Block-FP8
+  side layers for full prefill speed, vision enabled, 500k ctx) with two 100%
+  lossless upgrades — no extra draft checkpoint needed:
+  1. **`MTP_MOE_NVFP4=1`**: Online-quantizes the MTP drafter's 512 Block-FP8
+     experts to **NVFP4 W4A16 Marlin** during weight loading (`2,401 -> 1,350 MiB`,
+     `-1.05 GiB` VRAM freed, `1.47×` faster MTP MoE, 100% lossless via target
+     verification, zero prefill penalty).
+  2. **3 GiB Lemire fast-range C++17 PLE row cache (`PLE_CACHE_MB=3072`)**:
+     Reinvests the freed VRAM into **19.15M cached PLE rows** (`~73 GiB` OS
+     page-cache equivalent, `87.2%` warm hit rate, parallel multi-miss gather).
+  *(Opt-in: set `SIDE_FP8_MARLIN=1 SIDE_FP8_MARLIN_SKIP_SUBSTRS=in_proj_qkvz` to
+  trade ~8% long-context prefill speed for +3–8% long-context/batch decode.)*
+- **`extreme-fast`** *(single-checkpoint daily driver, image `qwen38-flash-dgx:v0.34-extreme`)*: `MOE_BACKEND=marlin` (W4A16
+  BF16-activation MoE), per-quant kernel routing (`b12x` for NVFP4 W4A16 +
+  Cutlass for Block-FP8 side layers), online NVFP4 on target `lm_head` / 97
+  HyperConnections / PLE `kv_proj` / MTP dense layers, online FP8 `embed_tokens`,
+  and a native C++17 compact 4-way CLOCK PLE row cache (`2048` MiB cap). Pass
+  `LANGUAGE_MODEL_ONLY=1` if you want to skip the ~856 MiB vision tower.
+- **`extreme-max`** *(cold-prefill priority)*: Same as `extreme-fast` with the
+  stock `FLASHINFER_CUTLASS` W4A4 MoE backend to preserve peak cold long-context
+  prefill speed.
+- **`extreme-lossless`** *(100% lossless)*: C++ PLE row cache + NVFP4 MTP dense/head
+  with stock MoE and zero target-weight quantization.
+
+Measured on a single DGX Spark (NVIDIA GB10, `sm_121a`, 500k context, vision
+enabled, matched 6-task real-world coding & prose streaming suite at `T=0.0`:
+Rust Hello World no-think/think, Python async rate limiter, Go concurrency debug
+think, DB MVCC prose, Rust parallel CLI):
+
+| Real-World Metric (500k ctx, vision ON) | `v0.34 extreme-fast` (`MTP=3`) | **`v0.34 extreme-coding` (`MTP=3`)** | Change |
+| --- | ---: | ---: | ---: |
+| Run 1 Cold — Mean Decode (Weighted) | 60.69 (60.02w) tok/s | **60.96 (60.61w) tok/s** | +0.6 tok/s |
+| Run 2 Warm — Mean Decode (Weighted) | 62.30 (61.78w) tok/s | **62.60 (62.38w) tok/s** | +0.6 tok/s |
+| Run 3 Hot — Mean Decode (Weighted) | 62.69 (61.82w) tok/s | **63.61 (62.85w) tok/s** | **+1.0 tok/s (+1.7%)** |
+| Run 3 Hot — Mean E2E | 61.48 tok/s | **62.33 tok/s** | **+0.85 tok/s** |
+| Hot `python_ratelimit` / `rust_cli` | 73.96 / 71.41 tok/s | **77.70 / 71.46 tok/s** | **+5.1% / parity** |
+| Hot `rust_hello_t` / `go_debug_t` (think) | 62.71 / 50.28 tok/s | **64.34 / 53.17 tok/s** | **+2.6% / +5.7%** |
+| 35.8k-tok prefill speed | ~2,650 tok/s | **2,575 tok/s** (`13.9s`) | preserved |
+| Loaded model weights VRAM | 74.00 GiB | **72.95 GiB** | **-1.05 GiB** |
+| Hot PLE cache hit rate | 77.0% (`8.39M` rows) | **87.2% (`19.15M` rows)** | **+10.2 pp** |
+
+`extreme-coding` passed **6/6** on `bench_tool_json.py`, **18/18 (0 tool errors)**
+on `bench_swe_micro.py`, and live vision image verification (`Red`).
+
+```bash
+./flash setup extreme-coding
+./flash serve extreme-coding
+```
 
 ## Choosing a 1M-context profile
 
@@ -128,6 +187,7 @@ With `published`, lower `CTX` if the engine reports a smaller KV ceiling.
 
 | Date | Change |
 | --- | --- |
+| 2026-12-01 | **vLLM 0.34.0 port + GB10 extreme profiles (`extreme-fast`, `extreme-max`, `extreme-lossless`).** Native C++17 PLE row cache, Marlin W4A16 MoE, per-quant `b12x`/Cutlass routing, and online NVFP4/FP8 quantization (+20–37% long-context decode, −5.5 GB peak memory, 2× faster weight load at 500k context). [Details and benchmarks](#gb10-extreme-optimization-profiles). |
 | 2026-11-15 | **Opt-in prefix-cache checkpoint workaround for vLLM 0.33.** [Configuration, cache-hit checks and validation limits](docs/PREFIX-CACHE-WORKAROUND.md). |
 | 2026-11-04 | **vLLM 0.33 and `mtp-fast` by default.** [Upgrade and measurements](#vllm-v033-upgrade). |
 | 2026-11-04 | **1M-context profiles.** `dflash-1m` and `mtp4-1m` passed retrieval at 990k. [Results and profile choice](#choosing-a-1m-context-profile). |

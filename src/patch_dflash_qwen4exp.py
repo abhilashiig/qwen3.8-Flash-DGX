@@ -62,12 +62,17 @@ What remains is what this script does:
     python3 patch_dflash_qwen4exp.py /usr/local/lib/python3.12/dist-packages
 """
 import ast
+import os
 import sys
 
 SP = sys.argv[1] if len(sys.argv) > 1 else "/usr/local/lib/python3.12/dist-packages"
 CFG = f"{SP}/vllm/model_executor/models/config.py"
 MDL = f"{SP}/vllm/models/qwen4_exp/nvidia/model.py"
-QSA = f"{SP}/vllm/models/qwen4_exp/common/qsa_cache.py"
+QSA = (
+    f"{SP}/vllm/models/qwen4_exp/common/qsa_indexer.py"
+    if os.path.exists(f"{SP}/vllm/models/qwen4_exp/common/qsa_indexer.py")
+    else f"{SP}/vllm/models/qwen4_exp/common/qsa_cache.py"
+)
 
 
 def edit(path, old, new, why):
@@ -218,22 +223,29 @@ if "qwen38-flash-dgx: dflash target seam" not in s:
 else:
     print("  already applied: model.py dflash seam tail")
 
-# --- (c) common/qsa_cache.py: ring widening for depths >= 5 (vllm#54912) ---
+# --- (c) common/qsa_indexer.py (or qsa_cache.py): ring widening for depths >= 5 (vllm#54912) ---
 edit(
     QSA,
     "from vllm.config.cache import CacheDType\n",
     "from vllm.config.cache import CacheDType\nfrom vllm.logger import init_logger\n",
     "qsa_cache logger import",
 )
-edit(
-    QSA,
-    "\n\n\ndef canonical_qsa_rope_positions(positions: torch.Tensor) -> torch.Tensor:",
-    "\n\n\nlogger = init_logger(__name__)\n\n\ndef canonical_qsa_rope_positions(positions: torch.Tensor) -> torch.Tensor:",
-    "qsa_cache module logger",
+_qsa_src = open(QSA).read()
+_qsa_cls_anchor = (
+    "\n\nclass QSARawKeyCache(_QSAIndexerCache):"
+    if "class QSARawKeyCache(_QSAIndexerCache):" in _qsa_src
+    else "\n\nclass QSAKeyStateCache(_QSAStateCache):"
 )
+if "logger = init_logger(__name__)" not in _qsa_src:
+    edit(
+        QSA,
+        "from vllm.logger import init_logger\n",
+        "from vllm.logger import init_logger\n\nlogger = init_logger(__name__)\n",
+        "qsa_cache module logger",
+    )
 edit(
     QSA,
-    "\n\nclass QSAKeyStateCache(_QSAStateCache):",
+    _qsa_cls_anchor,
     '''
 
 # The ring may be widened past the minimal whole-group size by at most this
@@ -248,20 +260,7 @@ QSA_RING_MAX_WIDENING = 2
 def qsa_ring_capacity(
     compress_ratio: int, num_speculative_tokens: int, block_size: int
 ) -> int:
-    """Rows of the QSA raw-key ring for a given attention block size.
-
-    The ring holds the open group's committed keys plus every row a
-    speculative step stores before acceptance is known (``span``). Anything
-    narrower lets a rejected draft row overwrite a committed key the next
-    step needs to close the group, so ``span`` is a lower bound; a wider ring
-    is slack. The ring is rounded up to whole groups, and a whole-group size
-    that divides ``block_size`` is preferred so that adding the circular-buffer
-    group does not increase the scheduler block size (the LCM over all
-    groups). When the minimal size does not divide ``block_size``, the next
-    multiple of ``compress_ratio`` that does is used, up to
-    ``QSA_RING_MAX_WIDENING`` times the minimal size; beyond that a
-    ``ValueError`` is raised rather than allocating a disproportionate ring.
-    """
+    """Rows of the QSA raw-key ring for a given attention block size."""
     span = compress_ratio + num_speculative_tokens
     minimal = compress_ratio * cdiv(span, compress_ratio)
     limit = min(block_size, QSA_RING_MAX_WIDENING * minimal)
@@ -284,10 +283,7 @@ def qsa_ring_capacity(
         f"{num_speculative_tokens} (compress ratio {compress_ratio}), and no "
         f"multiple of {compress_ratio} up to {limit} divides the attention "
         f"block size {block_size}; choose a depth whose ring divides it"
-    )
-
-
-class QSAKeyStateCache(_QSAStateCache):''',
+    )''' + _qsa_cls_anchor,
     "qsa_cache qsa_ring_capacity",
 )
 edit(

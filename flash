@@ -83,8 +83,9 @@ load_profile() {
   export DRAFT_MODEL="${DRAFT_MODEL:-}" DRAFT_TOKENS="${DRAFT_TOKENS:-4}"
 }
 
-# The image must match the current recipe. Retain old images locally for rollback.
-BASE_EXPECTED=v0.33
+# The image must match a supported recipe base. Retain old images locally for rollback.
+BASE_EXPECTED=v0.34
+image_base_ok() { case "${1:-}" in v0.33|v0.34) return 0 ;; *) return 1 ;; esac; }
 
 # Same snapshot resolution as scripts/serve.sh (refs/main first).
 snapshot_dir() {
@@ -218,7 +219,7 @@ cmd_doctor() {
   if [ "$docker_ok" != 1 ]; then warn "$IMAGE not checked: no docker access"
   elif have_image; then
     local b; b="$(image_base)"
-    if [ "$b" != "$BASE_EXPECTED" ]; then warn "$IMAGE is an old '${b:-unlabeled}' build, this recipe needs the $BASE_EXPECTED base — rebuild: ./flash setup $profile"; else ok "$IMAGE present (base $b)"; fi
+    if ! image_base_ok "$b"; then warn "$IMAGE is an old '${b:-unlabeled}' build, this recipe needs the $BASE_EXPECTED base — rebuild: ./flash setup $profile"; else ok "$IMAGE present (base $b)"; fi
     if [ -n "$DRAFT_MODEL" ] && ! image_has_dflash; then
       fail "$IMAGE lacks the DFlash capability label (patch 23) — rebuild: ./flash setup $profile"
     fi
@@ -274,9 +275,9 @@ cmd_setup() {
   echo "setup — profile '$profile' (image $IMAGE, mode $MODE). Every step is skipped when already done."
 
   step "1/4 image $IMAGE"
-  if have_image && [ "$(image_base)" = "$BASE_EXPECTED" ] \
+  if have_image && image_base_ok "$(image_base)" \
      && { [ -z "$DRAFT_MODEL" ] || image_has_dflash; } \
-     && require_split_prefill; then ok "already built (base $BASE_EXPECTED, required capabilities present)"; else
+     && require_split_prefill; then ok "already built (base $(image_base), required capabilities present)"; else
     [ -f "$HERE/Dockerfile" ] || die "Dockerfile not found in $HERE"
     run docker build -t "$IMAGE" "$HERE"; ok "built"; fi
 
@@ -325,9 +326,9 @@ cmd_serve() {
   [ "$MODE" = hybrid-mtp ] && { case "$MODEL" in RadixArk/*) ;; *) die "MODE=hybrid-mtp (the NVFP4 draft-experts graft) only applies to RadixArk/Qwen3.8-Flash-Next-NVFP4, whose MTP drafter is bf16; $MODEL already ships an fp8 drafter — use MODE=hybrid" ;; esac; have_graft || die "MTP graft not prepared — run: ./flash setup $profile"; }
   [ -n "${DRAFT_MODEL:-}" ] && { have_draft || die "draft model not downloaded — run: ./flash setup $profile"; }
   local b; b="$(image_base)"
-  [ "$b" != "$BASE_EXPECTED" ] && die "$IMAGE is an old '${b:-unlabeled}' build, this recipe needs the $BASE_EXPECTED base — run: ./flash setup $profile"
+  image_base_ok "$b" || die "$IMAGE is an old '${b:-unlabeled}' build, this recipe needs the $BASE_EXPECTED base — rebuild: ./flash setup $profile"
   if [ "$(container_state)" = running ]; then info "$NAME is running and will be replaced"; fi
-  if [ "$DRY" = 1 ]; then info "dry run: would exec scripts/serve.sh with the environment above"; redact_secrets "$(env)" | grep -E '^(MODE|IMAGE|NAME|SERVED_MODEL_NAME|PORT|CTX|YARN|MTP|DRAFT_MODEL|DRAFT_TOKENS|SEQS|CPUSET|MAMBA_SSM_DTYPE|GPU_MEM|KV_DTYPE|PREFIX_CACHE|SPLIT_PREFILL|DET_TOPK|EXACT_TOPK|DRAFT_VOCAB|MADVISE|FAST_ROWS|EFFORT_ALIAS|PREWARM|COMPILE_CACHE|EXTRA|DOCKER_EXTRA|LOG_REQUESTS|WORKERS)=' | sort | sed 's/^/    /'; return 0; fi
+  if [ "$DRY" = 1 ]; then info "dry run: would exec scripts/serve.sh with the environment above"; redact_secrets "$(env)" | grep -E '^(MODE|IMAGE|NAME|SERVED_MODEL_NAME|PORT|CTX|YARN|MTP|MTP_DRAFT_QUANT|MTP_DENSE_QUANT|DRAFT_MODEL|DRAFT_TOKENS|SEQS|CPUSET|MAMBA_SSM_DTYPE|GPU_MEM|KV_DTYPE|KV_CACHE_MEM|PREFIX_CACHE|SPLIT_PREFILL|DET_TOPK|EXACT_TOPK|DRAFT_VOCAB|MADVISE|FAST_ROWS|PLE_PREFETCH|PLE_CACHE_MB|MOE_BACKEND|LINEAR_BACKEND|KERNEL_CONFIG|B12X_MOE_A16|LANGUAGE_MODEL_ONLY|TARGET_LM_HEAD_QUANT|HC_QUANT|SIDE_EXTRA_QUANT|SIDE_FP8_TO_NVFP4|SIDE_NVFP4_SKIP_SUBSTRS|FP8_HYBRID_DISPATCH|FP8_B12X_MAX_M|EMBED_FP8|MOE_TOPK_OVERRIDE|SPEC_REJECTION_METHOD|FLY_WINDOW|FLY_ENTROPY_THRESHOLD|BREAKABLE_CUDAGRAPH|EFFORT_ALIAS|PREWARM|COMPILE_CACHE|EXTRA|DOCKER_EXTRA|LOG_REQUESTS|WORKERS)=' | sort | sed 's/^/    /'; return 0; fi
   remember_profile "$profile"
   exec "$HERE/scripts/serve.sh"
 }
