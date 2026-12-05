@@ -22,7 +22,7 @@ class ExtremeLaunchTest(LaunchTest):
         kcfg = json.loads(vllm_part[vllm_part.index("--kernel-config") + 1])
         self.assertEqual(kcfg["linear_backend_per_quant"]["nvfp4_w4a16"], "b12x")
         self.assertNotIn("--linear-backend", vllm_part)
-        self.assertIn("--language-model-only", vllm_part)
+        self.assertNotIn("--language-model-only", vllm_part)
         # Lossless profile must NOT quantize target lm_head, HC, embed, or dense side layers.
         self.assertFalse(any(a.startswith("VLLM_TARGET_LM_HEAD_QUANT=") for a in docker_part))
         self.assertFalse(any(a.startswith("VLLM_HC_QUANT=") for a in docker_part))
@@ -46,7 +46,15 @@ class ExtremeLaunchTest(LaunchTest):
         self.assertIn("VLLM_MTP_DENSE_QUANT=nvfp4", docker_part)
         self.assertIn("VLLM_EMBED_FP8=1", docker_part)
         self.assertIn("VLLM_PLE_MMAP_CACHE_MB=2048", docker_part)
+        self.assertIn("--enable-per-request-metrics", vllm_part)
         self.assertFalse(any(a.startswith("VLLM_SIDE_FP8_TO_NVFP4=") for a in docker_part))
+
+    def test_per_request_metrics_can_be_disabled(self):
+        r = self.run_script("flash", "serve", "extreme-fast", "PER_REQUEST_METRICS=0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        args = next(x for x in self.calls() if x[0] == "run")
+        vllm_part = args[args.index("test-image"):]
+        self.assertNotIn("--enable-per-request-metrics", vllm_part)
 
     def test_extreme_max_profile_and_fly_override(self):
         r = self.run_script(

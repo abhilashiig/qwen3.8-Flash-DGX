@@ -589,7 +589,10 @@ def apply_model() -> None:
             pcls.__init__ = _ple_init
             pcls._extreme_ple_kv_patched = True
 
-        from vllm.models.qwen4_exp.nvidia import indexer_qsa as idx_mod
+        try:
+            from vllm.models.qwen4_exp.nvidia import qsa_indexer as idx_mod
+        except ImportError:
+            from vllm.models.qwen4_exp.nvidia import indexer_qsa as idx_mod
         if hasattr(idx_mod, "Qwen4ExpQSAIndexer") and not getattr(
             idx_mod.Qwen4ExpQSAIndexer, "_extreme_idx_patched", False
         ):
