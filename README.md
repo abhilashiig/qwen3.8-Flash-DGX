@@ -1,9 +1,29 @@
-# Qwen3.8-Flash-Next on DGX Spark
+# Qwen3.8-Flash-Next on DGX Spark (Customized Fork)
 
-Run Qwen3.8-Flash-Next on one NVIDIA DGX Spark or ASUS GX10 with **vLLM 0.33**.
-The default profile, **`mtp-fast`**, serves the NVIDIA hybrid checkpoint at up
-to **500k tokens**. Optional profiles support **1M tokens**. The image reads the
-large PLE embedding table from NVMe via `mmap` to leave memory for the KV cache.
+> **Note:** This repository is a customized fork of
+> [blazux/qwen3.8-Flash-DGX](https://github.com/blazux/qwen3.8-Flash-DGX),
+> tailored to my own preferences and tuned for single-GB10 serving on **vLLM 0.34.0**.
+> Upstream profiles (`default` / `mtp-fast`, `dflash-1m`, `mtp4-1m`, etc.) remain
+> available, while this fork adds the **`extreme-*`** profiles, native C++17 PLE
+> row caching, online NVFP4/FP8 quantization hooks, and per-request metrics by default.
+
+Run Qwen3.8-Flash-Next on one NVIDIA DGX Spark or ASUS GX10 with **vLLM 0.34.0**.
+The image reads the large PLE embedding table from NVMe via `mmap` (accelerated by
+a 2 GiB C++17 row cache in the `extreme-*` profiles) to leave memory for the KV cache.
+
+## My Recommended Configuration (`extreme-fast`)
+
+For daily driving on a single DGX Spark, I use and recommend the **`extreme-fast`**
+profile (`profiles/extreme-fast.env` on image `qwen38-flash-dgx:v0.34-extreme`).
+It keeps all 512 MoE experts in **full NVFP4** with **exact MTP3 verification** and
+**vision enabled**, while pushing decode speed and memory efficiency well beyond the
+upstream baseline:
+
+- **Context & concurrency:** **500k context** (`YARN=1`, `SEQS=16`), fixed ~13 GiB FP8 KV cache (~909k tokens), BF16 recurrent SSM state (`MAMBA_SSM_DTYPE=bfloat16`), 16k prefill batch (`BATCH_TOKENS=16384`).
+- **MoE & linear kernels:** `MOE_BACKEND=marlin` (W4A16 BF16-activation MoE) + per-quant routing (`b12x` for NVFP4 W4A16, Cutlass for blockwise-FP8 side layers).
+- **Online quantization:** NVFP4 on target `lm_head`, 97 HyperConnections, PLE `kv_proj`/indexer, and MTP dense/draft head (`DRAFT_VOCAB=1` 65k shortlist), plus FP8 `embed_tokens`.
+- **PLE row cache & metrics:** 2 GiB native C++17 4-way CLOCK PLE cache (`PLE_CACHE_MB=2048`, `PLE_PREFETCH=1`) and `--enable-per-request-metrics` (`PER_REQUEST_METRICS=1`) on by default.
+- **Measured on one DGX Spark:** **63–69 tok/s** solo decode (flat out to 200k context), **103 tok/s** at 2× batch, **132 tok/s** at 4× batch, **100.86 GB** peak unified memory (−5.54 GB vs baseline), and **45.2 s** weight load (2× faster). See [GB10 extreme optimization profiles](#gb10-extreme-optimization-profiles) for full tables and alternatives (`extreme-max`, `extreme-lossless`).
 
 ## Quickstart
 
@@ -12,18 +32,21 @@ runtime, and roughly 140 GB of free disk for the weights plus 13 GB for the
 hybrid layout. Use NVMe for the weight cache.
 
 ```bash
-git clone https://github.com/blazux/qwen3.8-Flash-DGX.git
+git clone https://github.com/abhilashiig/qwen3.8-Flash-DGX.git
 cd qwen3.8-Flash-DGX
-./flash doctor
-./flash setup
-./flash serve
+./flash doctor extreme-fast
+./flash setup extreme-fast
+./flash serve extreme-fast
 ./flash wait
 ./flash test
 ```
 
 `setup` builds the image, downloads the weights and prepares the hybrid layout.
-The download is resumable. Startup loads roughly 75 GiB of weights and typically
-takes a few minutes.
+The download is resumable. Startup on `v0.34-extreme` loads the weights in ~45 s
+(first boot also warms the compile cache).
+
+To run the upstream `mtp-fast` profile instead, omit `extreme-fast` (or pass
+`default`).
 
 The OpenAI-compatible API defaults to `http://localhost:18300/v1` with the
 model name `qwen3.8-flash-next`.
@@ -42,10 +65,10 @@ shared network, use an authenticated gateway or set vLLM's `--api-key`. See
 
 | What you need | Profile |
 | --- | --- |
-| General serving up to 500k tokens | `default` / `mtp-fast` |
-| Fastest solo & long-context decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
+| **Recommended daily driver** — fastest solo & long-context decode at 500k (Marlin W4A16 MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-fast` |
 | Cold-prefill & 4x-batch priority at 500k (FlashInfer Cutlass MoE + online NVFP4/FP8 + C++ PLE cache, vision enabled) | `extreme-max` |
 | 100% lossless at 500k (C++ PLE cache + NVFP4 MTP, zero target-weight changes, vision enabled) | `extreme-lossless` |
+| Upstream general serving baseline up to 500k tokens (vLLM 0.33) | `default` / `mtp-fast` |
 | Faster greedy and sampled solo decode near 1M | `dflash-1m` |
 | More shared KV capacity at 1M | `mtp4-1m` |
 | Shorter interruptions to active streams during long prefills | `shared` |
